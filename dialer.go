@@ -138,6 +138,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	didReadResponse := make(chan struct{}) // closed after CONNECT write+read is done or fails
 	var (
 		resp *http.Response
+		br   *bufio.Reader
 	)
 	// Write the CONNECT request & read the response.
 	go func() {
@@ -146,9 +147,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		if err != nil {
 			return
 		}
-		// Okay to use and discard buffered reader here, because
-		// TLS server will not speak until spoken to.
-		br := bufio.NewReader(conn)
+		br = bufio.NewReader(conn)
 		resp, err = http.ReadResponse(br, connectReq)
 	}()
 	select {
@@ -167,6 +166,11 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	if resp.StatusCode != http.StatusOK {
 		conn.Close()
 		return nil, fmt.Errorf("failed proxying %d: %s", resp.StatusCode, resp.Status)
+	}
+	// A target that speaks first, as an SSH server does, may have its
+	// first bytes read along with the response: they are the connection's.
+	if br.Buffered() > 0 {
+		return &bufConn{Conn: conn, Reader: br}, nil
 	}
 	return conn, nil
 }
