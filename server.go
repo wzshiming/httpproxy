@@ -55,6 +55,11 @@ type Server struct {
 	Logger Logger
 	// Context is default context
 	Context context.Context
+	// ConnContext optionally modifies the context used for a new connection,
+	// as that of http.Server does: the dials and listens for the connection
+	// get the context it returns, or Context if that is nil. The provided ctx
+	// is Context.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// BytesPool getting and returning temporary bytes for use by io.CopyBuffer
 	BytesPool BytesPool
 }
@@ -123,6 +128,7 @@ func (s *Server) serveConn(conn net.Conn) error {
 	limit := &limitReader{r: conn}
 	c := &serverConn{
 		server: s,
+		ctx:    s.connContext(conn),
 		conn:   conn,
 		br:     bufio.NewReader(limit),
 	}
@@ -188,6 +194,7 @@ func (s *Server) serveConn(conn net.Conn) error {
 // serverConn is the state of a client connection.
 type serverConn struct {
 	server *Server
+	ctx    context.Context
 	conn   net.Conn
 	br     *bufio.Reader
 
@@ -228,7 +235,7 @@ func (c *serverConn) handleConnect(req *http.Request) error {
 	if address == "" {
 		address = req.Host
 	}
-	target, err := s.proxyDial(s.context(), "tcp", address)
+	target, err := s.proxyDial(c.ctx, "tcp", address)
 	if err != nil {
 		e := fmt.Sprintf("connect to %q failed: %v", address, err)
 		if err := c.writeError(gatewayStatus(err), e, true); err != nil {
@@ -260,7 +267,7 @@ func (c *serverConn) tunnel(target net.Conn) error {
 		buf1 = make([]byte, 32*1024)
 		buf2 = make([]byte, 32*1024)
 	}
-	return tunnel(s.context(), target, newBufConn(c.conn, c.br), buf1, buf2)
+	return tunnel(c.ctx, target, newBufConn(c.conn, c.br), buf1, buf2)
 }
 
 func (c *serverConn) handleForward(req *http.Request) (keepAlive bool, err error) {
@@ -437,8 +444,7 @@ func (c *serverConn) roundTrip(req *http.Request, address string, expectContinue
 
 func (c *serverConn) dialUpstream(scheme, address string) (net.Conn, error) {
 	s := c.server
-	ctx := s.context()
-	conn, err := s.proxyDial(ctx, "tcp", address)
+	conn, err := s.proxyDial(c.ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +462,7 @@ func (c *serverConn) dialUpstream(scheme, address string) (net.Conn, error) {
 		config.ServerName, _, _ = net.SplitHostPort(address)
 	}
 	tlsConn := tls.Client(conn, config)
-	err = tlsConn.HandshakeContext(ctx)
+	err = tlsConn.HandshakeContext(c.ctx)
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -655,6 +661,17 @@ func (s *Server) context() context.Context {
 		return context.Background()
 	}
 	return s.Context
+}
+
+// connContext is the context to serve conn with.
+func (s *Server) connContext(conn net.Conn) context.Context {
+	ctx := s.context()
+	if s.ConnContext != nil {
+		if connCtx := s.ConnContext(ctx, conn); connCtx != nil {
+			return connCtx
+		}
+	}
+	return ctx
 }
 
 // limitReader limits the bytes read from r, unlike io.LimitedReader
