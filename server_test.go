@@ -685,3 +685,104 @@ func TestUnsupportedALPN(t *testing.T) {
 		t.Fatalf("got error %v, want EOF", err)
 	}
 }
+
+// writeCounter counts the writes to a connection.
+type writeCounter struct {
+	net.Conn
+	n *atomic.Int32
+}
+
+func (c writeCounter) Write(p []byte) (int, error) {
+	c.n.Add(1)
+	return c.Conn.Write(p)
+}
+
+func TestForwardBuffersResponse(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i != 20; i++ {
+			w.Header().Set(fmt.Sprintf("X-Header-%d", i), "value")
+		}
+		fmt.Fprint(w, "hello")
+	}))
+	defer target.Close()
+
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	var writes atomic.Int32
+	go (&Server{}).ServeConn(writeCounter{Conn: server, n: &writes})
+
+	host := strings.TrimPrefix(target.URL, "http://")
+	br := bufio.NewReader(client)
+	for i := int32(1); i != 3; i++ {
+		_, err := io.WriteString(client, "GET http://"+host+"/ HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || string(body) != "hello" {
+			t.Fatalf("got body %q, %v", body, err)
+		}
+		if got := writes.Load(); got != i {
+			t.Fatalf("got %d writes for %d responses", got, i)
+		}
+	}
+}
+
+// TestForwardStreams has the target wait until the client got the part of the
+// response that it sent so far.
+func TestForwardStreams(t *testing.T) {
+	for _, tt := range []struct{ name, header string }{
+		{"chunked", ""},
+		{"length", "15"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			next := make(chan struct{})
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.header != "" {
+					w.Header().Set("Content-Length", tt.header)
+				}
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				for i := 0; i != 3; i++ {
+					select {
+					case <-next:
+					case <-r.Context().Done():
+						return
+					}
+					fmt.Fprint(w, "event")
+					w.(http.Flusher).Flush()
+				}
+			}))
+			defer target.Close()
+			proxy := proxyServer(&Server{}, nil)
+			defer proxy.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := proxyClient(proxy).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			buf := make([]byte, 5)
+			for i := 0; i != 3; i++ {
+				next <- struct{}{}
+				if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "event" {
+					t.Fatalf("got event %q, %v", buf, err)
+				}
+			}
+			if n, err := resp.Body.Read(buf); n != 0 || err != io.EOF {
+				t.Fatalf("got %d bytes, %v after the last event", n, err)
+			}
+		})
+	}
+}
