@@ -203,6 +203,9 @@ type serverConn struct {
 	upstream    net.Conn
 	upstreamBr  *bufio.Reader
 	upstreamKey string
+
+	// bw buffers the response of a forwarded request, see writeResponse.
+	bw *bufio.Writer
 }
 
 // handle handles a request, keepAlive reports whether the
@@ -339,7 +342,7 @@ func (c *serverConn) handleForward(req *http.Request) (keepAlive bool, err error
 	}
 	resp.Close = !keepAlive
 
-	err = resp.Write(c.conn)
+	err = c.writeResponse(resp)
 	resp.Body.Close()
 	if err != nil {
 		c.closeUpstream()
@@ -365,6 +368,38 @@ func (c *serverConn) handleForward(req *http.Request) (keepAlive bool, err error
 		}
 	}
 	return keepAlive, nil
+}
+
+// writeResponse writes the response to the client through a buffer, as
+// Response.Write writes each part of the header on its own. What is buffered
+// is sent before more of the body is waited for, see upstreamReader.
+func (c *serverConn) writeResponse(resp *http.Response) error {
+	if c.bw == nil {
+		c.bw = bufio.NewWriter(c.conn)
+	}
+	// The body must not be read by bufio.Writer.ReadFrom, which does not
+	// expect to be flushed by the reader it reads from.
+	err := resp.Write(struct{ io.Writer }{c.bw})
+	if err != nil {
+		return err
+	}
+	return c.bw.Flush()
+}
+
+// upstreamReader reads from the target, and sends the client what is buffered
+// for it first, as the target may take its time to send more.
+type upstreamReader struct {
+	conn   net.Conn
+	client *serverConn
+}
+
+func (r *upstreamReader) Read(p []byte) (int, error) {
+	if bw := r.client.bw; bw != nil && bw.Buffered() > 0 {
+		if err := bw.Flush(); err != nil {
+			return 0, err
+		}
+	}
+	return r.conn.Read(p)
 }
 
 // handleUpgrade relays the data of the protocol the target switched to.
@@ -413,7 +448,7 @@ func (c *serverConn) roundTrip(req *http.Request, address string, expectContinue
 				return nil, nil, err
 			}
 			c.upstream = upstream
-			c.upstreamBr = bufio.NewReader(upstream)
+			c.upstreamBr = bufio.NewReader(&upstreamReader{conn: upstream, client: c})
 			c.upstreamKey = key
 		}
 
