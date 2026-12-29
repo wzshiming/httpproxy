@@ -57,11 +57,8 @@ func parseBasicAuth(auth string) (username, password string, ok bool) {
 }
 
 // basicAuth HTTP Basic Authentication string.
-func basicAuth(u *url.Userinfo) (base string) {
-	const prefix = BasicAuthName + " "
-
-	s := u.String()
-	base = base64.StdEncoding.EncodeToString(*(*[]byte)(unsafe.Pointer(&s)))
-
-	return prefix + base
+func basicAuth(u *url.Userinfo) string {
+	// Not u.String(), which escapes them as in a URL.
+	password, _ := u.Password()
+	return BasicAuthName + " " + base64.StdEncoding.EncodeToString([]byte(u.Username()+":"+password))
 }
