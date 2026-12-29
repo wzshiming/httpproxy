@@ -70,7 +70,7 @@ func TestDialerKeepsEarlyData(t *testing.T) {
 			}
 
 			// Half-close still reaches the proxy, which then ends its echo.
-			cw, ok := conn.(interface{ CloseWrite() error })
+			cw, ok := conn.(closeWriter)
 			if !ok {
 				t.Fatalf("%T cannot half-close", conn)
 			}
