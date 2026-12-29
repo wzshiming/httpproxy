@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -81,5 +82,20 @@ func TestDialerKeepsEarlyData(t *testing.T) {
 				t.Fatalf("read after half-close = %v, want EOF", err)
 			}
 		})
+	}
+}
+
+func TestDialerCredentials(t *testing.T) {
+	for _, user := range []*url.Userinfo{
+		url.UserPassword("user", "plain"),
+		url.UserPassword("user", "p@s:s/w%4 0?#"),
+		url.UserPassword("us@er", "密码"),
+		url.User("user"),
+	} {
+		password, _ := user.Password()
+		username, got, ok := parseBasicAuth(basicAuth(user))
+		if !ok || username != user.Username() || got != password {
+			t.Errorf("%v: the server gets %q and %q, %v", user, username, got, ok)
+		}
 	}
 }
