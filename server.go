@@ -255,19 +255,7 @@ func (c *serverConn) handleConnect(req *http.Request) error {
 // tunnel relays the data between the client and the target until both directions are done.
 func (c *serverConn) tunnel(target net.Conn) error {
 	s := c.server
-	var buf1, buf2 []byte
-	if s.BytesPool != nil {
-		buf1 = s.BytesPool.Get()
-		buf2 = s.BytesPool.Get()
-		defer func() {
-			s.BytesPool.Put(buf1)
-			s.BytesPool.Put(buf2)
-		}()
-	} else {
-		buf1 = make([]byte, 32*1024)
-		buf2 = make([]byte, 32*1024)
-	}
-	return tunnel(c.ctx, target, newBufConn(c.conn, c.br), buf1, buf2)
+	return tunnel(c.ctx, target, newBufConn(c.conn, c.br), s.BytesPool)
 }
 
 func (c *serverConn) handleForward(req *http.Request) (keepAlive bool, err error) {
